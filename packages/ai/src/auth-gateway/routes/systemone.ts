@@ -13,58 +13,61 @@
  */
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { logger } from "@oh-my-pi/pi-utils";
+import * as AIError from "../../error";
 import { classifyGatewayError } from "../../error/gateway";
-import { createNativeJudge, isJudgmentApi } from "../../judgment/native";
+import { checkNativeJudgmentImages, createNativeJudge, isJudgmentApi } from "../../judgment/native";
 import * as systemOne from "../../providers/systemone-server";
 import { deterministicUuid } from "../../utils/deterministic-id";
+import { withResolvedHeaders } from "../../utils/model-headers";
 import {
 	type AuthGatewayRouteOptions,
 	buildGatewayApiKeyResolver,
-	mirrorRequestAbort,
+	gatewayRequestLogFields,
 	recordGatewayUsage,
 	resolveGatewayApiKey,
 } from "../dispatch";
-import { gatewayResponseHeaders, json, resolveClientIdentity } from "../http";
+import {
+	beginGatewayJsonRequest,
+	gatewayResponseHeaders,
+	json,
+	noStoreErrorResponse,
+	resolveClientIdentity,
+} from "../http";
 
 export async function handleSystemOne(
 	bootOpts: AuthGatewayRouteOptions,
 	req: Request,
 	peer: string,
 ): Promise<Response> {
-	const startedAt = performance.now();
-	const requestId = crypto.randomUUID();
-	const controller = mirrorRequestAbort(req);
-	const aborted = (): Response => systemOne.formatError(499, "request_aborted", "client closed request");
-	if (controller.signal.aborted) return aborted();
-
-	let body: unknown;
-	try {
-		body = await req.json();
-	} catch (error) {
-		if (controller.signal.aborted) return aborted();
-		return systemOne.formatError(400, "invalid_request_error", `Invalid JSON body: ${String(error)}`);
-	}
-	if (controller.signal.aborted) return aborted();
+	const begun = await beginGatewayJsonRequest(req, noStoreErrorResponse);
+	if (begun instanceof Response) return begun;
+	const { startedAt, requestId, controller, aborted } = begun;
 
 	let parsed: systemOne.SystemOneParsedRequest;
 	try {
-		parsed = systemOne.parseRequest(body);
+		parsed = systemOne.parseRequest(begun.body);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		// TypeSafe answers body validation failures with 422.
-		return systemOne.formatError(422, "invalid_request_error", message);
+		return noStoreErrorResponse(422, "invalid_request_error", message);
 	}
 
 	const model = bootOpts.resolveModel(parsed.modelId);
 	if (!model) {
-		return systemOne.formatError(404, "invalid_request_error", `Unknown model: ${parsed.modelId}`);
+		return noStoreErrorResponse(404, "invalid_request_error", `Unknown model: ${parsed.modelId}`);
 	}
 	if (!isJudgmentApi(model.api)) {
-		return systemOne.formatError(
+		return noStoreErrorResponse(
 			422,
 			"invalid_request_error",
 			`Model ${parsed.modelId} does not answer System One judgments`,
 		);
+	}
+	// Model capability and dialect caps are known locally: reject before credential lookup or refresh.
+	try {
+		checkNativeJudgmentImages(model, parsed.request, parsed.imageAssets);
+	} catch (error) {
+		return noStoreErrorResponse(422, "invalid_request_error", error instanceof Error ? error.message : String(error));
 	}
 	const client = resolveClientIdentity(req.headers);
 	// Judgments carry no conversation to derive a session from. One sticky
@@ -72,22 +75,9 @@ export async function handleSystemOne(
 	// still lets `markUsageLimitReached` hand off to a sibling account.
 	const sessionId = deterministicUuid(`systemone\u0000${model.provider}/${model.id}`);
 
-	const apiKey = await resolveGatewayApiKey(bootOpts.storage, model, sessionId, controller.signal, peer);
+	const apiKey = await resolveGatewayApiKey(bootOpts, model, sessionId, controller.signal, peer);
 	if (controller.signal.aborted) return aborted();
-	if ("status" in apiKey) return systemOne.formatError(apiKey.status, apiKey.type, apiKey.message);
-
-	const judge = createNativeJudge(model, {
-		apiKey: buildGatewayApiKeyResolver(
-			bootOpts.storage,
-			model,
-			sessionId,
-			apiKey,
-			controller.signal,
-			"systemone",
-			peer,
-		),
-		fetch: bootOpts.fetch,
-	});
+	if ("status" in apiKey) return noStoreErrorResponse(apiKey.status, apiKey.type, apiKey.message);
 
 	logger.info("auth-gateway request", {
 		requestId,
@@ -97,11 +87,21 @@ export async function handleSystemOne(
 		resolvedModel: model.id,
 		stream: false,
 		peer,
+		...gatewayRequestLogFields(bootOpts, apiKey),
 	});
 
 	try {
+		// Registered models carry their configured headers (Copilot API identity, models.yml
+		// overrides) only behind `resolveHeaders`; chat routes resolve them in `stream`.
+		const { headers } = await withResolvedHeaders(model, controller.signal);
+		const judge = createNativeJudge(model, {
+			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "systemone", peer),
+			headers,
+			fetch: bootOpts.fetch,
+		});
 		const result = await judge.judge(parsed.request, {
 			signal: controller.signal,
+			imageAssets: parsed.imageAssets,
 			// A split judgment that fails still billed the chunks that succeeded.
 			onPartialUsage: usage => {
 				if (usage.cost.total === 0) calculateCost(model, usage);
@@ -117,8 +117,12 @@ export async function handleSystemOne(
 		return json(200, body, gatewayResponseHeaders(model, { requestId, costUsd: result.usage.cost.total, startedAt }));
 	} catch (error) {
 		if (controller.signal.aborted) return aborted();
-		const classified = classifyGatewayError(error);
+		const message = error instanceof Error ? error.message : String(error);
+		const classified =
+			error instanceof AIError.ValidationError
+				? { status: 422, type: "invalid_request_error", message }
+				: classifyGatewayError(error);
 		logger.warn("auth-gateway judgment failed", { format: "systemone", error: classified.message, peer });
-		return systemOne.formatError(classified.status, classified.type, classified.message);
+		return noStoreErrorResponse(classified.status, classified.type, classified.message);
 	}
 }

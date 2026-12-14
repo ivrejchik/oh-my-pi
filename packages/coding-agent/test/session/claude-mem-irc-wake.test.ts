@@ -205,7 +205,7 @@ describe("claude-mem IRC wake authorization on a real AgentSession", () => {
 	function terminalAgentEnd(session: AgentSession): Promise<void> {
 		const { promise, resolve } = Promise.withResolvers<void>();
 		const unsubscribe = session.subscribe(event => {
-			if (event.type !== "agent_end" || event.isTerminal === false) return;
+			if (event.type !== "agent_end") return;
 			unsubscribe();
 			resolve();
 		});

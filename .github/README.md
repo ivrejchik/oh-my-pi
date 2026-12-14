@@ -97,7 +97,7 @@ gh workflow run fork-upstream-sync.yml --repo ivrejchik/oh-my-pi --ref custom -f
 Что он делает:
 
 1. Берёт последнюю версию `@oh-my-pi/pi-coding-agent` из npm. Релиз вливается только если его натив уже опубликован в npm.
-2. `scripts/fork/merge-upstream.sh` делает `git merge vX.Y.Z` в `custom`. Это merge, а не rebase: ветка никогда не перезаписывается через force-push. Конфликты в файлах каталога, которые апстрим генерирует (`models.json`, `rules.json`, список `login-order` в `_order.kdl`), разрешаются сами: берётся версия апстрима, и `scripts/fork/reapply-catalog.ts` заново добавляет в неё Keenable.
+2. `scripts/fork/merge-upstream.sh` делает `git merge vX.Y.Z` в `custom`. Это merge, а не rebase: ветка никогда не перезаписывается через force-push. Конфликты в файлах каталога, которые апстрим генерирует (`rules.json`, список `login-order` в `_order.kdl`), разрешаются сами: берётся версия апстрима, и `scripts/fork/reapply-catalog.ts` заново добавляет в неё `/login keenable`.
 3. Если слилось без конфликтов, собирает и проверяет результат, затем пушит `custom` и тег `vX.Y.Z`, а открытые issue про апстрим закрывает. На машины новая версия попадёт при следующем `omp-sync`.
 4. Если остался конфликт в другом файле или проверка упала, в форк ничего не пушится, а заводится issue «Upstream vX.Y.Z: merge conflicts» или «… failed verification». Открыта всегда только одна такая issue: при новой неудаче предыдущие закрываются как устаревшие (если разрешить конфликт с самым новым релизом, старые покрываются автоматически).
 
@@ -127,18 +127,18 @@ gh issue close <N> --repo ivrejchik/oh-my-pi
 
 На что обратить внимание:
 
-- **Генерируемые файлы каталога** (`models.json`, `rules.json`, `_order.kdl`) `merge-upstream.sh` разрешает сам и в списке конфликтов их не показывает. Если всё же пришлось трогать их руками: возьми версию апстрима и запусти `bun scripts/fork/reapply-catalog.ts`. `verify.sh` упадёт, если каталог не перегенерирован.
-- **Документация:** в апстримные строки доков не вписывай Keenable, клади факты о нём в отдельную секцию Keenable. Правки чужих строк конфликтуют почти в каждом релизе.
+- **Генерируемые файлы каталога** (`rules.json`, `_order.kdl`) `merge-upstream.sh` разрешает сам и в списке конфликтов их не показывает. Если всё же пришлось трогать их руками: возьми версию апстрима и запусти `bun scripts/fork/reapply-catalog.ts`. `verify.sh` упадёт, если каталог не перегенерирован.
+- **Документация:** в апстримные строки доков не вписывай доработки форка, клади их в отдельные строки и секции. Правки чужих строк конфликтуют почти в каждом релизе.
 - **CHANGELOG:** взять версию апстрима и вернуть записи форка в раздел `[Unreleased]`.
 - Где живёт код форка, чтобы было проще разбирать конфликты:
 
 | Доработка | Файлы |
 | --- | --- |
 | claude-mem: ядро | `packages/coding-agent/src/claude-mem/**`; настройки в `claude-mem/settings.ts`, зарегистрированы в `config/all-settings.ts` |
-| claude-mem: выбор бэкенда | `memory-backend/{settings,resolve,types,index}.ts`, условие `claudeMemActive` в `config/settings-ui.ts`, группа `Claude-mem` в `packages/tui/src/overlays/settings-defs.ts` |
-| claude-mem: инструменты | `tools/{memory-recall,memory-retain,memory-reflect,memory-edit,work-state,learn,index,builtin-names}.ts`, `memory-backend/tool-names.ts`, `task/read-only-policy.ts`, `prompts/tools/{memory-edit,work-state-write,work-state-read}.md`, `internal-urls/memory-protocol.ts`; доки `docs/tools/work_state_{write,read}.md` |
-| claude-mem: авторизация ходов (через IRC и для сабагентов) | `session/{agent-session,irc-bridge,session-memory}.ts`, `irc/bus.ts`, `task/{index,executor,structured-subagent,workpool}.ts`, `eval/agent-bridge.ts`, `vibe/runtime.ts`, `sdk.ts` |
-| Keenable | `web/search/providers/keenable.ts`, `web/search/provider.ts`, `packages/tui/src/tools/web-search-types.ts`, `priority.json` (цепочка `web`, сразу после Exa), `packages/catalog/src/compat/rules/{providers/web.kdl,auth/keenable.kdl,auth/_order.kdl}`, `compat/auth-ids.ts`, `cli/help-extra.ts` |
+| claude-mem: выбор бэкенда | `memory-backend/{settings,resolve,types,index}.ts`, условие `claudeMemActive` в `config/settings-ui.ts`, группа `Claude-mem` в `config/settings-defs.ts` |
+| claude-mem: инструменты | `tools/{memory-recall,memory-retain,memory-reflect,memory-edit,memory-tool-support,work-state,learn,registry,index,builtin-names}.ts`, `memory-backend/tool-names.ts`, `task/read-only-policy.ts`, `prompts/tools/{memory-edit,work-state-write,work-state-read}.md`, `internal-urls/memory-protocol.ts`; доки `docs/tools/work_state_{write,read}.md` |
+| claude-mem: авторизация ходов (через IRC и для сабагентов) | `session/{agent-session,irc-bridge,session-memory}.ts`, `irc/bus.ts`, `task/{index,executor,structured-subagent,workpool}.ts`, `eval/agent-bridge.ts`, `vibe/runtime.ts`, `sdk.ts`; `thread/subagent-worker.ts` держит сабагентов на главном потоке, пока бэкенд `claude-mem` (у его состояния нет моста между потоками) |
+| `/login keenable` (сам поиск Keenable есть в апстриме) | `packages/catalog/src/compat/rules/auth/{keenable.kdl,_order.kdl}` |
 | Встроенный агент | `prompts/agents/architecture-deep-researcher.md`, `task/agents.ts` |
 
 Пути без префикса — относительно `packages/coding-agent/src/`.
@@ -148,7 +148,7 @@ gh issue close <N> --repo ivrejchik/oh-my-pi
 | Скрипт | Что делает |
 | --- | --- |
 | `scripts/fork/merge-upstream.sh [X.Y.Z]` | Вливает релиз апстрима (по умолчанию последний из npm), сам разрешая конфликты в генерируемых файлах каталога. Коды выхода: `0` — слито или уже есть, `1` — ошибка, `2` — остался конфликт, мерж открыт. |
-| `scripts/fork/reapply-catalog.ts` | Заново добавляет в генерируемый каталог доработки форка (строку `web.keenable` в `models.json`, `keenable` в `login-order`) и пересобирает `rules.json`. Можно запускать сколько угодно раз, результат не меняется. Нужны зависимости и натив (`install.sh --no-launcher`). |
+| `scripts/fork/reapply-catalog.ts` | Заново добавляет в генерируемый каталог доработки форка (`keenable` в `login-order`) и пересобирает `rules.json`. Можно запускать сколько угодно раз, результат не меняется. Нужны зависимости и натив (`install.sh --no-launcher`). |
 | `scripts/fork/install.sh` | Ставит закоммиченный HEAD как релиз (зависимости, натив из npm или жёсткой ссылкой из соседнего релиза), переключает `~/.local/bin/omp` и удаляет неиспользуемые релизы. Если HEAD уже установлен, отрабатывает почти мгновенно. Папку релизов можно задать через `OMP_RELEASES_DIR`. |
 | `scripts/fork/install.sh --no-launcher` | Готовит текущий чекаут на месте (зависимости + натив), без релиза и лаунчера. Нужен для сборки на GitHub, `verify.sh` и разработки. |
 | `scripts/fork/verify.sh` | Проверка типов в `coding-agent`, свежесть генерируемого каталога, все тесты, изменённые форком относительно ближайшего тега `v*`, проверка, что встроенные агенты разбираются. |

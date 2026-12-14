@@ -61,7 +61,6 @@ export function isTextBlock(value: unknown): value is { type: "text"; text: stri
 	return isRecord(value) && value.type === "text" && typeof value.text === "string";
 }
 
-const XD_DEVICE_PREFIX = "xd://";
 const MEMORY_URL_PREFIX = "memory://";
 
 export interface ObservedTool {
@@ -71,41 +70,42 @@ export interface ObservedTool {
 	args: unknown;
 }
 
+/** Tool commands a `bash` call dispatched (`details.toolCommands`). */
+function bashToolCommands(result: unknown): { tool: string; mode: unknown; args?: unknown }[] {
+	const details = isRecord(result) ? result.details : undefined;
+	if (!isRecord(details) || !Array.isArray(details.toolCommands)) return [];
+	return details.toolCommands.filter(
+		(dispatch): dispatch is { tool: string; mode: unknown; args?: unknown } =>
+			isRecord(dispatch) && typeof dispatch.tool === "string",
+	);
+}
+
 /**
  * Decide what a finished tool call looks like to the observer, or `undefined`
  * when it must not be observed.
  *
- * Discoverable tools run as `write` calls to `xd://<device>` with a JSON body,
- * so a memory `recall` would otherwise arrive as a `Write` of a fake path
- * carrying the recalled memories — a feedback loop. Those calls are unwrapped
- * to the device name and its decoded arguments, then gated like a direct call.
- * `read memory://…` is skipped for the same reason.
+ * Discoverable tools run as commands inside a `bash` call, listed in the
+ * result's `details.toolCommands`. A bash call that dispatched a memory tool
+ * carries recalled memories in its output — a feedback loop — so it is skipped
+ * whole. A bash call that executed exactly one tool command is observed as that
+ * tool with its arguments. `read memory://…` is skipped for the same reason.
  */
-export function resolveObservedTool(toolName: string, args: unknown): ObservedTool | undefined {
-	let name = toolName;
-	let observedArgs = args;
+export function resolveObservedTool(toolName: string, args: unknown, result: unknown): ObservedTool | undefined {
+	if (OBSERVATION_SKIP_TOOLS[toolName]) return undefined;
 	if (
-		toolName === "write" &&
+		toolName === "read" &&
 		isRecord(args) &&
 		typeof args.path === "string" &&
-		args.path.startsWith(XD_DEVICE_PREFIX)
+		args.path.startsWith(MEMORY_URL_PREFIX)
 	) {
-		name = args.path.slice(XD_DEVICE_PREFIX.length).split(/[/?#]/, 1)[0] ?? "";
-		if (!name) return undefined;
-		observedArgs = args.content;
-		if (typeof observedArgs === "string") {
-			try {
-				observedArgs = JSON.parse(observedArgs) as unknown;
-			} catch {
-				// keep the raw body
-			}
-		}
-	}
-	if (OBSERVATION_SKIP_TOOLS[name]) return undefined;
-	if (name === "read" && isRecord(args) && typeof args.path === "string" && args.path.startsWith(MEMORY_URL_PREFIX)) {
 		return undefined;
 	}
-	return { name, args: observedArgs };
+	if (toolName !== "bash") return { name: toolName, args };
+	const dispatches = bashToolCommands(result);
+	if (dispatches.some(dispatch => OBSERVATION_SKIP_TOOLS[dispatch.tool])) return undefined;
+	const [only] = dispatches;
+	if (dispatches.length === 1 && only.mode === "execute") return { name: only.tool, args: only.args ?? args };
+	return { name: toolName, args };
 }
 
 /**

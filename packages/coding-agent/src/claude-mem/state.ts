@@ -19,6 +19,7 @@ import { composeRecallQuery, hasSubstantiveContent, stripMemoryTags, truncateRec
 import { extractMessages } from "../hindsight/transcript";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
+import type { AgentSessionHandle } from "../session/agent-session-handle";
 import {
 	type ClaudeMemClient,
 	ClaudeMemError,
@@ -49,8 +50,11 @@ interface AgentSessionWithClaudeMemState extends AgentSession {
 	[kClaudeMemSessionState]?: ClaudeMemSessionState;
 }
 
-export function getClaudeMemSessionState(session: AgentSession | undefined): ClaudeMemSessionState | undefined {
-	return session ? (session as AgentSessionWithClaudeMemState)[kClaudeMemSessionState] : undefined;
+/** claude-mem state tagged on `session`; any session handle may be scanned (only local sessions carry the tag). */
+export function getClaudeMemSessionState(session: AgentSessionHandle | undefined): ClaudeMemSessionState | undefined {
+	if (!session) return undefined;
+	const state: ClaudeMemSessionState | undefined = Reflect.get(session, kClaudeMemSessionState);
+	return state;
 }
 
 export function setClaudeMemSessionState(
@@ -433,7 +437,7 @@ export class ClaudeMemSessionState {
 		let recall: string | undefined;
 		let recallDone = false;
 		if (bootstrapSettled && this.config.autoRecall && !this.hasRecalledForFirstTurn && prompt) {
-			const history = extractMessages(this.session.sessionManager);
+			const history = extractMessages(this.session.sessionManager.getEntries());
 			const query = composeRecallQuery(
 				prompt,
 				[...history, { role: "user", content: prompt }],
@@ -519,7 +523,7 @@ export class ClaudeMemSessionState {
 	async recallForCompaction(messages: AgentMessage[]): Promise<string | undefined> {
 		const latest = lastUserText(messages);
 		if (!latest) return undefined;
-		const history = extractMessages(this.session.sessionManager);
+		const history = extractMessages(this.session.sessionManager.getEntries());
 		const query = composeRecallQuery(latest, history, this.config.recallContextTurns);
 		return await this.recallForContext(truncateRecallQuery(query, latest, this.config.recallMaxQueryChars));
 	}
@@ -543,7 +547,8 @@ export class ClaudeMemSessionState {
 				return;
 			}
 			case "agent_end":
-				if (this.aliasOf || event.isTerminal === false) return;
+				// Fires once per run, when nothing can resume it.
+				if (this.aliasOf) return;
 				this.summarizeTurn(event.messages);
 				return;
 			default:
@@ -554,7 +559,7 @@ export class ClaudeMemSessionState {
 	/** Queue one tool result as an observation. No-op for skipped tools and disabled subagents. */
 	observeToolResult(toolName: string, args: unknown, result: unknown, isError: boolean, toolCallId?: string): void {
 		if (!this.config.autoObserve || this.excluded) return;
-		const observed = resolveObservedTool(toolName, args);
+		const observed = resolveObservedTool(toolName, args, result);
 		if (!observed) return;
 		if (this.aliasOf && !this.config.observeSubagents) return;
 		const primary = this.primary;
@@ -584,7 +589,9 @@ export class ClaudeMemSessionState {
 	/** `/memory enqueue`: summarize the current transcript now and wait for the queue to drain. */
 	async forceSummarizeCurrentSession(): Promise<void> {
 		if (this.aliasOf) return;
-		const latest = extractMessages(this.session.sessionManager).findLast(message => message.role === "assistant");
+		const latest = extractMessages(this.session.sessionManager.getEntries()).findLast(
+			message => message.role === "assistant",
+		);
 		if (latest) this.#enqueueSummarize(latest.content);
 		await this.flush();
 	}

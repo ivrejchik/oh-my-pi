@@ -42,7 +42,6 @@ describe("parseCardTitleReply", () => {
 	});
 
 	it.each([
-		["a code longer than 6", '<title nf="nf-md-flask" emoji="🧪" code="FLAKIEST">Fix flaky tests</title>'],
 		["a code with punctuation", '<title emoji="🧪" code="FL-KY">Fix flaky tests</title>'],
 		[
 			"no icon the card form can show",
@@ -60,11 +59,33 @@ describe("parseCardTitleReply", () => {
 		);
 	});
 
+	it("keeps a code of up to 8 characters whole and shortens a longer one", () => {
+		expect(
+			parseCardTitleReply('<title emoji="⚠️" code="CALLOUT">Redesign markdown callout block</title>', "emoji"),
+		).toBe("⚠️ CALLOUT: Redesign markdown callout block");
+		expect(parseCardTitleReply('<title emoji="🔕" code="NOTIFICATIONS">Mute notifications</title>', "emoji")).toBe(
+			"🔕 NTFCTNS: Mute notifications",
+		);
+		expect(parseCardReply("nf-md-format_quote 💬 CONFIGURATIONS", "emoji")).toEqual({ icon: "💬", code: "CNFGRTNS" });
+	});
+
 	it("reads the line card form inside a plain tag, but not an ordinary title with a colon", () => {
 		expect(parseCardTitleReply("<title>🗄️ Z3: Exclude z3 from bun test</title>", "emoji")).toBe(
 			"🗄️ Z3: Exclude z3 from bun test",
 		);
 		expect(parseCardTitleReply("<title>Fix: the parser</title>", "emoji")).toBe("Fix: the parser");
+	});
+
+	it("reads a code heading the text when the icons are attributes, but not a plain title's leading word", () => {
+		expect(parseCardTitleReply('<title emoji="⏳">WAIT Observe agent waits</title>', "emoji")).toBe(
+			"⏳ WAIT: Observe agent waits",
+		);
+		expect(parseCardTitleReply("<title>CI pipeline fails on arm64</title>", "emoji")).toBe(
+			"CI pipeline fails on arm64",
+		);
+		expect(parseCardTitleReply('<title emoji="📝">A new parser for imports</title>', "emoji")).toBe(
+			"A new parser for imports",
+		);
 	});
 
 	it("reconciles the title's casing against the user's message", () => {
@@ -92,7 +113,7 @@ describe("splitCardTitle", () => {
 		["a plain title", "Fix flaky park tests"],
 		["an ASCII prefix before a colon", "Fix BUG: the parser"],
 		["a lowercase code", "🧪 flaky: Fix flaky park tests"],
-		["a code longer than 6", "🧪 FLAKIEST: Fix flaky park tests"],
+		["a code longer than 8", "🧪 FLAKINESS: Fix flaky park tests"],
 	])("leaves %s whole", (_case, title) => {
 		expect(splitCardTitle(title)).toBeUndefined();
 	});
@@ -116,7 +137,6 @@ describe("parseCardReply", () => {
 	it.each([
 		["no icon", "FLAKY"],
 		["no code", "🧪"],
-		["a code longer than 6", "🧪 FLAKIEST"],
 		["a word before the icon", "Card 🧪 FLAKY"],
 	])("names no card for %s", (_case, reply) => {
 		expect(parseCardReply(reply, "emoji")).toBeUndefined();

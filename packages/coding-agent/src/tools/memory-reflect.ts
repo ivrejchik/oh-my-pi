@@ -1,14 +1,12 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
+import { prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { formatRecallForTool } from "../claude-mem/content";
-import { isHindsightConfigured, loadHindsightConfig } from "../hindsight/config";
 import { ensureBankExists } from "../hindsight/bank";
 import reflectDescription from "../prompts/tools/reflect.md" with { type: "text" };
-import { sessionMemoryToolRefs } from "../memory-backend/tool-names";
 import type { ToolSession } from ".";
-
 import { cfgMemoryBackend } from "../memory-backend/settings";
+import { hasRecallBackend, logFailure, requireClaudeMem, requireHindsight, requireMnemopi } from "./memory-tool-support";
 
 const memoryReflectSchema = type({
 	query: type("string").describe("question to answer"),
@@ -17,14 +15,14 @@ const memoryReflectSchema = type({
 
 export type MemoryReflectParams = typeof memoryReflectSchema.infer;
 
+const NOTHING_FOUND = "No relevant information found to reflect on.";
+
 export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> {
 	readonly name = "reflect";
 	readonly approval = "read" as const;
 	readonly label = "Reflect";
 	get description(): string {
-		return prompt.render(reflectDescription, {
-			toolRefs: sessionMemoryToolRefs(this.session),
-		});
+		return prompt.render(reflectDescription);
 	}
 	readonly parameters = memoryReflectSchema;
 	readonly strict = true;
@@ -34,93 +32,51 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 	constructor(private readonly session: ToolSession) {}
 
 	static createIf(session: ToolSession): MemoryReflectTool | null {
-		const backend = cfgMemoryBackend.get(session.settings);
-		if (backend !== "hindsight" && backend !== "mnemopi" && backend !== "claude-mem") return null;
-		if (backend === "hindsight" && !isHindsightConfigured(loadHindsightConfig(session.settings))) return null;
-		return new MemoryReflectTool(session);
+		return hasRecallBackend(session) ? new MemoryReflectTool(session) : null;
 	}
 
 	async execute(_id: string, params: MemoryReflectParams, signal?: AbortSignal): Promise<AgentToolResult> {
 		return untilAborted(signal, async () => {
-			const backend = cfgMemoryBackend.get(this.session.settings);
-			if (backend === "mnemopi") {
-				const state = this.session.getMnemopiSessionState?.();
-				if (!state) {
-					throw new Error("Mnemopi backend is not initialised for this session.");
-				}
+			const text = await this.#reflect(params, signal);
+			return { content: [{ type: "text", text }], details: {} };
+		});
+	}
 
-				try {
-					const query = params.context?.trim()
-						? `${params.query.trim()}\n\nAdditional context:\n${params.context.trim()}`
-						: params.query;
-					const results = await state.recallResultsScoped(query);
-					if (results.length === 0) {
-						return {
-							content: [{ type: "text", text: "No relevant information found to reflect on." }],
-							details: {},
-						};
-					}
-					const summary = state.formatContextScoped(results);
-					return {
-						content: [{ type: "text", text: `Based on recalled memories:\n\n${summary}` }],
-						details: {},
-					};
-				} catch (err) {
-					logger.warn("reflect failed", { backend: "mnemopi", bank: state.config.bank, error: String(err) });
-					throw err instanceof Error ? err : new Error(String(err));
-				}
-			}
-
-			if (backend === "claude-mem") {
-				const state = this.session.getClaudeMemSessionState?.();
-				if (!state) {
-					throw new Error("claude-mem backend is not initialised for this session.");
-				}
-
-				try {
-					const query = params.context?.trim()
-						? `${params.query.trim()}\n\nAdditional context:\n${params.context.trim()}`
-						: params.query;
-					const results = await state.search(query, { limit: Math.max(state.config.recallLimit, 20), signal });
-					if (results.observations.length === 0 && results.sessions.length === 0) {
-						return {
-							content: [{ type: "text", text: "No relevant information found to reflect on." }],
-							details: {},
-						};
-					}
-					const summary = formatRecallForTool(results.observations, results.sessions);
-					return {
-						content: [{ type: "text", text: `Based on recalled observations:\n\n${summary}` }],
-						details: {},
-					};
-				} catch (err) {
-					logger.warn("reflect failed", { backend: "claude-mem", error: String(err) });
-					throw err instanceof Error ? err : new Error(String(err));
-				}
-			}
-
-			const state = this.session.getHindsightSessionState?.();
-			if (!state) {
-				throw new Error("Hindsight backend is not initialised for this session.");
-			}
-
-			try {
-				await ensureBankExists(state.client, state.bankId, state.config, state.banksSet);
-				const response = await state.client.reflect(state.bankId, params.query, {
-					context: params.context,
-					budget: state.config.recallBudget,
-					tags: state.recallTags,
-					tagsMatch: state.recallTagsMatch,
+	#reflect({ query, context }: MemoryReflectParams, signal?: AbortSignal): Promise<string> {
+		const backend = cfgMemoryBackend.get(this.session.settings);
+		if (backend === "mnemopi") {
+			const state = requireMnemopi(this.session);
+			return logFailure("reflect", { backend: "mnemopi", bank: state.config.bank }, async () => {
+				const extra = context?.trim();
+				const results = await state.recallResultsScoped(
+					extra ? `${query.trim()}\n\nAdditional context:\n${extra}` : query,
+				);
+				if (results.length === 0) return NOTHING_FOUND;
+				return `Based on recalled memories:\n\n${await state.formatContextScoped(results)}`;
+			});
+		}
+		if (backend === "claude-mem") {
+			const state = requireClaudeMem(this.session);
+			return logFailure("reflect", { backend: "claude-mem" }, async () => {
+				const extra = context?.trim();
+				const results = await state.search(extra ? `${query.trim()}\n\nAdditional context:\n${extra}` : query, {
+					limit: Math.max(state.config.recallLimit, 20),
+					signal,
 				});
-				const text = response.text?.trim() || "No relevant information found to reflect on.";
-				return {
-					content: [{ type: "text", text }],
-					details: {},
-				};
-			} catch (err) {
-				logger.warn("reflect failed", { bankId: state.bankId, error: String(err) });
-				throw err instanceof Error ? err : new Error(String(err));
-			}
+				if (results.observations.length === 0 && results.sessions.length === 0) return NOTHING_FOUND;
+				return `Based on recalled observations:\n\n${formatRecallForTool(results.observations, results.sessions)}`;
+			});
+		}
+		const state = requireHindsight(this.session);
+		return logFailure("reflect", { bankId: state.bankId }, async () => {
+			await ensureBankExists(state.client, state.bankId, state.config, state.banksSet);
+			const response = await state.client.reflect(state.bankId, query, {
+				context,
+				budget: state.config.recallBudget,
+				tags: state.recallTags,
+				tagsMatch: state.recallTagsMatch,
+			});
+			return response.text?.trim() || NOTHING_FOUND;
 		});
 	}
 }

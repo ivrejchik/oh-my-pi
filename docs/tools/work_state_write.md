@@ -11,7 +11,7 @@
 - Tool metadata: `approval = "read"`, `loadMode = "discoverable"`, not strict (`fields` is an open map).
 - Registration requires `memory.backend = "claude-mem"` and `CLAUDE_MEM_WORK_STATE_ENABLED` not `false` (environment, then `~/.claude-mem/settings.json`; default on). It follows backend switches like the other memory tools.
 - In an unrestricted session with an explicit tool list, registration auto-includes it for claude-mem. Restricted lists are not widened.
-- In an ordinary `tools.xdev` session it is presented as `xd://work_state_write`.
+- In an ordinary `tools.commands` session with `bash` active, it is presented as a tool command (`work_state_write --help`, `work_state_write <args>` in `bash`); an explicitly requested tool remains top-level.
 
 ## Inputs
 

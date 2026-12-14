@@ -1,221 +1,180 @@
 /**
  * Keenable Web Search Provider
  *
- * Calls Keenable's search REST API and maps results into the unified
- * SearchResponse shape used by the web search tool. A credential admits the
- * provider to the auto chain; explicit selection falls back to the keyless
- * `/public` endpoint, which is rate limited per IP and consumes no credits.
+ * POST https://api.keenable.ai/v1/search with `X-API-Key` when a `keenable`
+ * credential resolves; otherwise (explicit selection only) the keyless,
+ * per-IP rate-limited https://api.keenable.ai/v1/search/public endpoint.
+ * Docs: https://docs.keenable.ai/api-reference/search
  */
-import {
-	type AuthStorage,
-	type FetchImpl,
-	getEnvApiKey,
-	resolveApiKeyOnce,
-	seedApiKeyResolver,
-	withAuth,
-} from "@oh-my-pi/pi-ai";
-import { isRecord } from "@oh-my-pi/pi-utils";
-import { formatQuery, parseSearchQuery } from "../query";
+import { type AuthStorage, type FetchImpl, resolveApiKeyOnce, seedApiKeyResolver, withAuth } from "@oh-my-pi/pi-ai";
+import type { StructuredQuery } from "../query";
+import { parseSearchQuery } from "../query";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../types";
 import { clampNumResults, dateToAgeSeconds } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
-import { classifyProviderHttpError, withHardTimeout } from "./utils";
+import {
+	classifyProviderHttpError,
+	keywordQuery,
+	normalizeHttpUrl,
+	normalizeSearchText,
+	readLimitedText,
+	siteHosts,
+	withHardTimeout,
+} from "./utils";
 
 const KEENABLE_SEARCH_URL = "https://api.keenable.ai/v1/search";
 const KEENABLE_PUBLIC_SEARCH_URL = "https://api.keenable.ai/v1/search/public";
-/** Required app identifier on the keyless endpoint. */
+/** App identifier the keyless endpoint requires; requests without it are rejected with 400. */
 const KEENABLE_APP_TITLE = "oh-my-pi";
 const DEFAULT_NUM_RESULTS = 10;
 const MAX_NUM_RESULTS = 50;
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_ERROR_BYTES = 8 * 1024;
 
-/** Relative `published_after` deltas in Keenable's `<number><unit>` syntax. */
-const RECENCY_DELTA: Record<NonNullable<SearchParams["recency"]>, string> = {
+/** Keenable accepts relative deltas on its date filters. */
+const RECENCY_DELTAS: Record<NonNullable<SearchParams["recency"]>, string> = {
 	day: "1d",
 	week: "7d",
 	month: "1mo",
 	year: "1y",
 };
 
-export interface KeenableSearchParams {
+type SearchParamsWithFetch = SearchParams & { fetch?: FetchImpl };
+
+interface KeenableSearchBody {
 	query: string;
-	num_results?: number;
-	recency?: SearchParams["recency"];
-	/** Single `site:` host mapped to Keenable's `site` filter. */
+	max_results: number;
 	site?: string;
-	/** `after:` inclusive lower publish bound, ISO `YYYY-MM-DD`. */
 	published_after?: string;
-	/** `before:` exclusive upper publish bound, ISO `YYYY-MM-DD`. */
 	published_before?: string;
-	signal?: AbortSignal;
-	timeoutMs?: number;
-	fetch?: FetchImpl;
+}
+
+interface KeenableSearchResult {
+	title?: unknown;
+	url?: unknown;
+	snippet?: unknown;
+	published_at?: unknown;
 }
 
 interface KeenableSearchResponse {
 	results?: unknown;
 }
 
-function getErrorMessage(value: unknown): string | null {
-	if (typeof value === "string") {
-		const trimmed = value.trim();
-		return trimmed.length > 0 ? trimmed : null;
-	}
-	if (!isRecord(value)) return null;
-	for (const key of ["detail", "error", "message"]) {
-		const message = getErrorMessage(value[key]);
-		if (message) return message;
-	}
-	return null;
-}
-
-/** Exported for testing. Builds the Keenable request body from unified params. */
-export function buildRequestBody(params: KeenableSearchParams): Record<string, unknown> {
-	const body: Record<string, unknown> = {
-		query: params.query,
-		max_results: clampNumResults(params.num_results, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS),
+/**
+ * Keenable takes plain keywords and quoted phrases; a single `site:` host maps
+ * to the native `site` filter and date bounds to `published_after` /
+ * `published_before`. Everything else is left to the central post-filter.
+ */
+function buildKeenableBody(
+	parsed: StructuredQuery,
+	recency: SearchParams["recency"],
+	maxResults: number,
+): KeenableSearchBody {
+	const body: KeenableSearchBody = {
+		query: keywordQuery("keenable", parsed, { phrases: true }),
+		max_results: maxResults,
 	};
-	if (params.site) body.site = params.site;
-	if (params.published_after) body.published_after = params.published_after;
-	// The parsed `before:` bound is exclusive; a bare date on Keenable's
-	// `_before` filter covers the whole day, so cut at midnight instead.
-	if (params.published_before) body.published_before = `${params.published_before}T00:00:00Z`;
-	// Explicit before:/after: bounds take precedence over the relative recency
-	// window; sending both would over-restrict.
-	if (params.recency && !params.published_after && !params.published_before) {
-		body.published_after = RECENCY_DELTA[params.recency];
-	}
+	const sites = siteHosts(parsed.sites);
+	if (sites.length === 1) body.site = sites[0];
+	const after = parsed.after ?? (recency ? RECENCY_DELTAS[recency] : undefined);
+	if (after) body.published_after = after;
+	if (parsed.before) body.published_before = parsed.before;
 	return body;
 }
 
 async function callKeenableSearch(
 	apiKey: string | undefined,
-	params: KeenableSearchParams,
-): Promise<{ response: KeenableSearchResponse; requestId?: string }> {
-	const headers: Record<string, string> = { "Content-Type": "application/json" };
+	body: KeenableSearchBody,
+	params: SearchParamsWithFetch,
+): Promise<KeenableSearchResponse> {
+	const headers: Record<string, string> = {
+		Accept: "application/json",
+		"Content-Type": "application/json",
+	};
 	if (apiKey) headers["X-API-Key"] = apiKey;
 	else headers["X-Keenable-Title"] = KEENABLE_APP_TITLE;
 
 	const response = await (params.fetch ?? fetch)(apiKey ? KEENABLE_SEARCH_URL : KEENABLE_PUBLIC_SEARCH_URL, {
 		method: "POST",
 		headers,
-		body: JSON.stringify(buildRequestBody(params)),
+		body: JSON.stringify(body),
 		signal: withHardTimeout(params.signal, params.timeoutMs),
 	});
 
 	if (!response.ok) {
-		const errorText = await response.text();
+		const errorText = await readLimitedText(response, "keenable", MAX_ERROR_BYTES, true);
 		const classified = classifyProviderHttpError("keenable", response.status, errorText);
 		if (classified) throw classified;
-		let message = errorText.trim();
-		if (message.length === 0) {
-			message = response.statusText;
-		} else {
-			try {
-				message = getErrorMessage(JSON.parse(errorText)) ?? message;
-			} catch {
-				// Keep raw text fallback.
-			}
-		}
-		throw new SearchProviderError("keenable", `Keenable API error (${response.status}): ${message}`, response.status);
+		throw new SearchProviderError(
+			"keenable",
+			`Keenable search API error (${response.status}): ${errorText}`,
+			response.status,
+		);
 	}
 
-	let payload: unknown;
+	const raw = await readLimitedText(response, "keenable", MAX_RESPONSE_BYTES);
 	try {
-		payload = await response.json();
+		return JSON.parse(raw) as KeenableSearchResponse;
 	} catch {
-		throw new SearchProviderError("keenable", "Keenable API returned invalid JSON", 500);
+		throw new SearchProviderError("keenable", "Keenable search API returned invalid JSON", 500);
 	}
-	const requestId = response.headers.get("x-request-id") ?? undefined;
-	return { response: isRecord(payload) ? payload : {}, requestId };
-}
-
-function toSearchResponse(
-	response: KeenableSearchResponse,
-	numResults: number,
-	requestId: string | undefined,
-	authMode: "api_key" | "keyless",
-): SearchResponse {
-	const sources: SearchSource[] = [];
-	if (Array.isArray(response.results)) {
-		for (const result of response.results) {
-			if (!isRecord(result) || typeof result.url !== "string" || !result.url) continue;
-			const title = typeof result.title === "string" && result.title ? result.title : result.url;
-			const snippet =
-				typeof result.snippet === "string" && result.snippet
-					? result.snippet
-					: typeof result.description === "string" && result.description
-						? result.description
-						: undefined;
-			const publishedDate = typeof result.published_at === "string" ? result.published_at : undefined;
-			sources.push({
-				title,
-				url: result.url,
-				snippet,
-				publishedDate,
-				ageSeconds: dateToAgeSeconds(publishedDate),
-			});
-		}
-	}
-	return {
-		provider: "keenable",
-		sources: sources.slice(0, numResults),
-		requestId,
-		authMode,
-	};
 }
 
 /** Execute Keenable web search. */
-export async function searchKeenable(params: SearchParams): Promise<SearchResponse> {
+export async function searchKeenable(params: SearchParamsWithFetch): Promise<SearchResponse> {
+	const maxResults = Math.floor(
+		clampNumResults(params.numSearchResults ?? params.limit, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS),
+	);
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
-	const keenableParams: KeenableSearchParams = {
-		query: params.query,
-		num_results: params.numSearchResults ?? params.limit,
-		recency: params.recency,
-		signal: params.signal,
-		timeoutMs: params.timeoutMs,
-		fetch: params.fetch,
-	};
-	if (parsed.hasDirectives) {
-		// Keenable ranks natural text; re-emit only phrases and -exclusions.
-		keenableParams.query = formatQuery(parsed, { phrases: true, negation: true });
-		// `site` accepts one host; several `site:` values are any-of, so leave
-		// those (and every -site:) to the central lenient post-filter.
-		if (parsed.sites.length === 1) {
-			const host = parsed.sites[0].split("/", 1)[0];
-			if (host) keenableParams.site = host;
-		}
-		if (parsed.after) keenableParams.published_after = parsed.after;
-		if (parsed.before) keenableParams.published_before = parsed.before;
+	const body = buildKeenableBody(parsed, params.recency, maxResults);
+	const keyResolver = params.authStorage.keys.resolver("keenable", { sessionId: params.sessionId });
+	const apiKey = await resolveApiKeyOnce(keyResolver, params.signal);
+	let data: KeenableSearchResponse;
+	if (apiKey) {
+		// Reuse the preflight credential, then let withAuth refresh / rotate on 401/402.
+		data = await withAuth(seedApiKeyResolver(apiKey, keyResolver), key => callKeenableSearch(key, body, params), {
+			signal: params.signal,
+		});
+	} else if (params.authStorage.keys.source("keenable") !== undefined) {
+		// A configured credential that fails to resolve must not silently downgrade to anonymous search.
+		throw new SearchProviderError(
+			"keenable",
+			"Keenable credentials could not be resolved. Check your configured API key or credential helper.",
+		);
+	} else {
+		data = await callKeenableSearch(undefined, body, params);
 	}
 
-	const numResults = clampNumResults(keenableParams.num_results, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS);
-	const keyResolver = params.authStorage.keys.resolver("keenable", { sessionId: params.sessionId });
-	const resolvedKey = await resolveApiKeyOnce(keyResolver, params.signal);
-	const authMode = resolvedKey ? "api_key" : "keyless";
-	const call = (searchParams: KeenableSearchParams) =>
-		resolvedKey
-			? withAuth(seedApiKeyResolver(resolvedKey, keyResolver), key => callKeenableSearch(key, searchParams), {
-					signal: params.signal,
-				})
-			: callKeenableSearch(undefined, searchParams);
+	if (!Array.isArray(data.results)) {
+		throw new SearchProviderError("keenable", "Keenable search API returned an unexpected response shape", 500);
+	}
 
-	const first = await call(keenableParams);
-	const response = toSearchResponse(first.response, numResults, first.requestId, authMode);
-	const hasTimeFilter = Boolean(
-		keenableParams.recency || keenableParams.published_after || keenableParams.published_before,
-	);
-	if (!hasTimeFilter || response.sources.length > 0) return response;
+	const sources: SearchSource[] = [];
+	const seen = new Set<string>();
+	for (const entry of data.results as unknown[]) {
+		if (typeof entry !== "object" || entry === null) continue;
+		const result = entry as KeenableSearchResult;
+		const url = normalizeHttpUrl(result.url);
+		if (!url || seen.has(url)) continue;
+		seen.add(url);
+		const publishedDate =
+			typeof result.published_at === "string" && result.published_at ? result.published_at : undefined;
+		sources.push({
+			title: normalizeSearchText(result.title) ?? url,
+			url,
+			snippet: normalizeSearchText(result.snippet),
+			publishedDate,
+			ageSeconds: dateToAgeSeconds(publishedDate),
+		});
+	}
 
-	// Publish-date filters drop pages without a known `published_at`; retry once without them.
-	const retry = await call({
-		...keenableParams,
-		recency: undefined,
-		published_after: undefined,
-		published_before: undefined,
-	});
-	return toSearchResponse(retry.response, numResults, retry.requestId, authMode);
+	return {
+		provider: "keenable",
+		sources: sources.slice(0, maxResults),
+		authMode: apiKey ? "api_key" : "anonymous",
+	};
 }
 
 /** Search provider for Keenable web search. */
@@ -223,17 +182,22 @@ export class KeenableProvider extends SearchProvider {
 	readonly id = "keenable";
 	readonly label = "Keenable";
 
-	/** Auto-chain admission requires a credential (`/login keenable` or KEENABLE_API_KEY). */
+	/** The auto chain admits Keenable only when a key is configured. */
 	isAvailable(authStorage: AuthStorage): boolean {
-		return authStorage.keys.source("keenable") !== undefined || !!getEnvApiKey("keenable");
+		return authStorage.keys.source("keenable") !== undefined;
 	}
 
-	/** Explicit selection runs keyless against the public endpoint when no credential resolves. */
+	/** An explicit `web/keenable` selection works without a key via the public endpoint. */
 	override isExplicitlyAvailable(_authStorage: AuthStorage): boolean {
 		return true;
 	}
 
-	search(params: SearchParams): Promise<SearchResponse> {
+	/** Without a key, search runs on the keyless public endpoint. */
+	override isKeyless(authStorage: AuthStorage): boolean {
+		return !this.isAvailable(authStorage);
+	}
+
+	search(params: SearchParamsWithFetch): Promise<SearchResponse> {
 		return searchKeenable(params);
 	}
 }

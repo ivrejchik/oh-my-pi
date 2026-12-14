@@ -1,14 +1,12 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
+import { pluralize, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { formatRecallForTool } from "../claude-mem/content";
-import { isHindsightConfigured, loadHindsightConfig } from "../hindsight/config";
 import { formatCurrentTime, formatMemories } from "../hindsight/content";
 import recallDescription from "../prompts/tools/recall.md" with { type: "text" };
-import { sessionMemoryToolRefs } from "../memory-backend/tool-names";
 import type { ToolSession } from ".";
-
 import { cfgMemoryBackend } from "../memory-backend/settings";
+import { hasRecallBackend, logFailure, requireClaudeMem, requireHindsight, requireMnemopi } from "./memory-tool-support";
 
 const memoryRecallSchema = type({
 	query: type("string").describe("natural language search query"),
@@ -16,14 +14,20 @@ const memoryRecallSchema = type({
 
 export type MemoryRecallParams = typeof memoryRecallSchema.infer;
 
+/** A backend's matches: `noun` names one match, `note` qualifies the scope. */
+interface RecallFound {
+	count: number;
+	formatted: string;
+	noun?: string;
+	note?: string;
+}
+
 export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 	readonly name = "recall";
 	readonly approval = "read" as const;
 	readonly label = "Recall";
 	get description(): string {
-		return prompt.render(recallDescription, {
-			toolRefs: sessionMemoryToolRefs(this.session),
-		});
+		return prompt.render(recallDescription);
 	}
 	readonly parameters = memoryRecallSchema;
 	readonly strict = true;
@@ -33,112 +37,56 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 	constructor(private readonly session: ToolSession) {}
 
 	static createIf(session: ToolSession): MemoryRecallTool | null {
-		const backend = cfgMemoryBackend.get(session.settings);
-		if (backend !== "hindsight" && backend !== "mnemopi" && backend !== "claude-mem") return null;
-		if (backend === "hindsight" && !isHindsightConfigured(loadHindsightConfig(session.settings))) return null;
-		return new MemoryRecallTool(session);
+		return hasRecallBackend(session) ? new MemoryRecallTool(session) : null;
 	}
 
 	async execute(_id: string, params: MemoryRecallParams, signal?: AbortSignal): Promise<AgentToolResult> {
 		return untilAborted(signal, async () => {
-			const backend = cfgMemoryBackend.get(this.session.settings);
-			if (backend === "mnemopi") {
-				const state = this.session.getMnemopiSessionState?.();
-				if (!state) {
-					throw new Error("Mnemopi backend is not initialised for this session.");
-				}
-				try {
-					const results = await state.recallResultsScoped(params.query);
-					if (results.length === 0) {
-						return {
-							content: [{ type: "text", text: "No relevant memories found." }],
-							details: {},
-							useless: true,
-						};
-					}
-					const formatted = state.formatScopedRecallWithIds(results);
-					return {
-						content: [
-							{
-								type: "text",
-								text: `Found ${results.length} relevant ${results.length === 1 ? "memory" : "memories"} (as of ${formatCurrentTime()} UTC):\n\n${formatted}`,
-							},
-						],
-						details: {},
-					};
-				} catch (err) {
-					logger.warn("recall failed", { backend: "mnemopi", bank: state.config.bank, error: String(err) });
-					throw err instanceof Error ? err : new Error(String(err));
-				}
-			}
+			const found = await this.#recall(params.query, signal);
+			if (!found)
+				return { content: [{ type: "text", text: "No relevant memories found." }], details: {}, useless: true };
+			const text = `Found ${found.count} relevant ${pluralize(found.noun ?? "memory", found.count)}${found.note ?? ""} (as of ${formatCurrentTime()} UTC):\n\n${found.formatted}`;
+			return { content: [{ type: "text", text }], details: {} };
+		});
+	}
 
-			if (backend === "claude-mem") {
-				const state = this.session.getClaudeMemSessionState?.();
-				if (!state) {
-					throw new Error("claude-mem backend is not initialised for this session.");
-				}
-				try {
-					const results = await state.search(params.query, { signal });
-					const count = results.observations.length + results.sessions.length;
-					if (count === 0) {
-						return {
-							content: [{ type: "text", text: "No relevant memories found." }],
-							details: {},
-							useless: true,
-						};
-					}
-					const scope = results.widened ? " (no project-scoped matches; showing every project)" : "";
-					const formatted = formatRecallForTool(results.observations, results.sessions);
-					return {
-						content: [
-							{
-								type: "text",
-								text: `Found ${count} relevant observation${count === 1 ? "" : "s"}${scope} (as of ${formatCurrentTime()} UTC):\n\n${formatted}`,
-							},
-						],
-						details: {},
-					};
-				} catch (err) {
-					logger.warn("recall failed", { backend: "claude-mem", error: String(err) });
-					throw err instanceof Error ? err : new Error(String(err));
-				}
-			}
-
-			const state = this.session.getHindsightSessionState?.();
-			if (!state) {
-				throw new Error("Hindsight backend is not initialised for this session.");
-			}
-
-			try {
-				const response = await state.client.recall(state.bankId, params.query, {
-					budget: state.config.recallBudget,
-					maxTokens: state.config.recallMaxTokens,
-					types: state.config.recallTypes.length > 0 ? state.config.recallTypes : undefined,
-					tags: state.recallTags,
-					tagsMatch: state.recallTagsMatch,
-				});
-				const results = response.results ?? [];
-				if (results.length === 0) {
-					return {
-						content: [{ type: "text", text: "No relevant memories found." }],
-						details: {},
-						useless: true,
-					};
-				}
-				const formatted = formatMemories(results);
+	/** The backend's matches, formatted; `undefined` when nothing matched. */
+	#recall(query: string, signal?: AbortSignal): Promise<RecallFound | undefined> {
+		const backend = cfgMemoryBackend.get(this.session.settings);
+		if (backend === "mnemopi") {
+			const state = requireMnemopi(this.session);
+			return logFailure("recall", { backend: "mnemopi", bank: state.config.bank }, async () => {
+				const results = await state.recallResultsScoped(query);
+				if (results.length === 0) return undefined;
+				return { count: results.length, formatted: state.formatScopedRecallWithIds(results) };
+			});
+		}
+		if (backend === "claude-mem") {
+			const state = requireClaudeMem(this.session);
+			return logFailure("recall", { backend: "claude-mem" }, async () => {
+				const results = await state.search(query, { signal });
+				const count = results.observations.length + results.sessions.length;
+				if (count === 0) return undefined;
 				return {
-					content: [
-						{
-							type: "text",
-							text: `Found ${results.length} relevant ${results.length === 1 ? "memory" : "memories"} (as of ${formatCurrentTime()} UTC):\n\n${formatted}`,
-						},
-					],
-					details: {},
+					count,
+					formatted: formatRecallForTool(results.observations, results.sessions),
+					noun: "observation",
+					note: results.widened ? " (no project-scoped matches; showing every project)" : undefined,
 				};
-			} catch (err) {
-				logger.warn("recall failed", { bankId: state.bankId, error: String(err) });
-				throw err instanceof Error ? err : new Error(String(err));
-			}
+			});
+		}
+		const state = requireHindsight(this.session);
+		return logFailure("recall", { bankId: state.bankId }, async () => {
+			const response = await state.client.recall(state.bankId, query, {
+				budget: state.config.recallBudget,
+				maxTokens: state.config.recallMaxTokens,
+				types: state.config.recallTypes.length > 0 ? state.config.recallTypes : undefined,
+				tags: state.recallTags,
+				tagsMatch: state.recallTagsMatch,
+			});
+			const results = response.results ?? [];
+			if (results.length === 0) return undefined;
+			return { count: results.length, formatted: formatMemories(results) };
 		});
 	}
 }

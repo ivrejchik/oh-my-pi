@@ -10,7 +10,7 @@
 ## Registration / Visibility
 - Tool metadata: `approval = "read"`, `strict = true`, `loadMode = "discoverable"`.
 - Same gating as [`work_state_write`](./work_state_write.md): `memory.backend = "claude-mem"` and work state not disabled.
-- In an ordinary `tools.xdev` session it is presented as `xd://work_state_read`.
+- In an ordinary `tools.commands` session with `bash` active, it is presented as a tool command (`work_state_read --help`, `work_state_read <args>` in `bash`); an explicitly requested tool remains top-level.
 
 ## Inputs
 

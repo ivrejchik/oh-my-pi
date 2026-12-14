@@ -1,4 +1,4 @@
-Edit long-term memories by id. Only ids returned by `{{toolRefs.recall}}`.
+Edit long-term memories by id. Only ids returned by `recall`.
 
 With the claude-mem backend only `forget` is available.
 
@@ -7,8 +7,8 @@ Operations:
 - `forget`: permanently delete working memory.
 - `invalidate`: softly supersede working or episodic memory; optional `replacement_id`.
 
-Fact ids — `{{toolRefs.recall}}` results marked `[facts]`: read-only. Inspect with `read memory://<id>`; any edit op → `not_editable`.
+Fact ids — `recall` results marked `[facts]`: read-only. Inspect with `read memory://<id>`; any edit op → `not_editable`.
 
 Prefer `invalidate` for stale memory whose history may still be useful. Use `forget` only for content requiring hard deletion.
 
-MUST read full memory before `update`. Recall previews clipped: trailing `…` marks truncation; `full_length` original size. `update` replaces content wholesale → updating a preview deletes its unseen tail. First `read memory://<id>`; pass merged content in `content`.
+MUST read full memory before `update`. Recall previews clipped: leading or trailing `…` marks truncation. `update` replaces content wholesale → updating a preview deletes its unseen tail. First `read memory://<id>`; pass merged content in `content`.

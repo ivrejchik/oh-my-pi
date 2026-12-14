@@ -7,8 +7,8 @@
 # machine can keep using a plain `git pull`. Only releases whose natives are on
 # npm are merged, because scripts/fork/install.sh installs them from there.
 #
-# Conflicts in catalog files upstream regenerates (models.json, rules.json,
-# the login-order list) are resolved automatically: upstream's copy plus
+# Conflicts in catalog files upstream regenerates (rules.json, the
+# login-order list) are resolved automatically: upstream's copy plus
 # scripts/fork/reapply-catalog.ts. Any other conflict leaves the merge in
 # progress: resolve it, `git commit`, then run scripts/fork/install.sh
 # --no-launcher and scripts/fork/verify.sh.
@@ -47,7 +47,7 @@ if git merge --no-edit -m "chore(fork): merge upstream $tag" "$tag"; then
 	exit 0
 fi
 
-generated="packages/catalog/src/models.json packages/catalog/src/compat/rules.json packages/catalog/src/compat/rules/auth/_order.kdl"
+generated="packages/catalog/src/compat/rules.json packages/catalog/src/compat/rules/auth/_order.kdl"
 conflicted="$(git diff --name-only --diff-filter=U)"
 regenerate=0
 for file in $generated; do

@@ -1,227 +1,179 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
-import type { AuthStorage, FetchImpl } from "@oh-my-pi/pi-ai";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { KeenableProvider, searchKeenable } from "@oh-my-pi/pi-coding-agent/web/search/providers/keenable";
-import { SearchProviderError } from "@oh-my-pi/pi-coding-agent/web/search/types";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import type { FetchImpl } from "@oh-my-pi/pi-ai";
+import { getSearchProvider } from "@oh-my-pi/pi-coding-agent/web/search/provider";
+import { searchKeenable } from "@oh-my-pi/pi-coding-agent/web/search/providers/keenable";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { captureJson, searchFixture, type SearchRequest } from "../helpers/ucodingagen7";
 
 const TEST_KEY = "keen_test_key";
+const savedEnvKey = process.env.KEENABLE_API_KEY;
 
-const registryAuthStorage = createInMemoryAuthStorage();
-const modelRegistry = new ModelRegistry(registryAuthStorage);
-const model = (() => {
-	const bundled = modelRegistry.find("web", "keenable");
-	if (!bundled) throw new Error("Expected bundled web/keenable model");
-	return bundled;
-})();
+const keyedStorage = createInMemoryAuthStorage();
+keyedStorage.keys.setRuntime("keenable", TEST_KEY);
+const keylessStorage = createInMemoryAuthStorage();
 
-// A developer's real KEENABLE_API_KEY would otherwise admit the provider in
-// the credential-gated availability check.
-const originalEnvKey = process.env.KEENABLE_API_KEY;
 beforeEach(() => {
 	delete process.env.KEENABLE_API_KEY;
 });
+
 afterEach(() => {
-	if (originalEnvKey === undefined) delete process.env.KEENABLE_API_KEY;
-	else process.env.KEENABLE_API_KEY = originalEnvKey;
+	vi.restoreAllMocks();
+	if (savedEnvKey === undefined) delete process.env.KEENABLE_API_KEY;
+	else process.env.KEENABLE_API_KEY = savedEnvKey;
 });
+
 afterAll(() => {
-	registryAuthStorage.close();
+	keyedStorage.close();
+	keylessStorage.close();
 });
 
-function makeAuthStorage(apiKey: string | undefined): AuthStorage {
-	return {
-		keys: {
-			async get() {
-				return apiKey;
-			},
-			resolver(provider: string, options?: { sessionId?: string }) {
-				expect(provider).toBe("keenable");
-				expect(options?.sessionId).toBe("session-keenable-test");
-				return async () => apiKey;
-			},
-			source(provider: string) {
-				return provider === "keenable" && apiKey ? { kind: "stored", concrete: true } : undefined;
-			},
+const keyed = searchFixture("keenable", keyedStorage);
+const keyless = searchFixture("keenable", keylessStorage);
+
+const RESULTS = {
+	results: [
+		{
+			title: "Bun v1.4.3",
+			url: "https://bun.com/blog/bun-v1.4.3",
+			snippet: "Fixes 166 issues,\n  addressing 122 👍.",
+			published_at: "2026-10-30T10:00:00Z",
 		},
-	} as unknown as AuthStorage;
-}
+		{ title: "", url: "https://bun.com/docs", snippet: "" },
+		{ title: "dup", url: "https://bun.com/blog/bun-v1.4.3", snippet: "duplicate" },
+		{ title: "bad", url: "javascript:alert(1)", snippet: "dropped" },
+	],
+};
 
-/** `null` requests the keyless path; `undefined` would trigger the default parameter. */
-function makeParams(query: string, apiKey: string | null = TEST_KEY) {
-	return {
-		query,
-		authStorage: makeAuthStorage(apiKey ?? undefined),
-		model,
-		modelRegistry,
-		systemPrompt: "Keenable test prompt",
-		sessionId: "session-keenable-test",
-	} as const;
-}
-
-interface Captured {
-	url: string;
-	headers: Record<string, string>;
-	body: Record<string, unknown>;
-}
-
-function capturingFetch(responder: (call: Captured, index: number) => Response): {
-	fetch: FetchImpl;
-	calls: Captured[];
-} {
-	const calls: Captured[] = [];
-	const fetchImpl: FetchImpl = async (input, init) => {
-		const call: Captured = {
-			url: typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url,
-			headers: (init?.headers ?? {}) as Record<string, string>,
-			body: JSON.parse(String(init?.body ?? "null")) as Record<string, unknown>,
-		};
-		calls.push(call);
-		return responder(call, calls.length - 1);
-	};
-	return { fetch: fetchImpl, calls };
-}
-
-function jsonResponse(payload: unknown, init?: ResponseInit): Response {
-	return new Response(JSON.stringify(payload), {
-		status: 200,
-		headers: { "Content-Type": "application/json" },
-		...init,
-	});
+async function bodyFor(query: string, extra: { recency?: "week"; numSearchResults?: number } = {}) {
+	const captured: SearchRequest[] = [];
+	await searchKeenable({ ...keyless(query), ...extra, fetch: captureJson(captured, () => Response.json(RESULTS)) });
+	return captured[0].body;
 }
 
 describe("Keenable web search provider", () => {
-	it("maps keyed responses into SearchResponse and forwards recency as a relative delta", async () => {
-		const { fetch, calls } = capturingFetch(() =>
-			jsonResponse(
-				{
-					query: "latest ai news",
-					results: [
-						{
-							title: "Result One",
-							url: "https://example.com/one",
-							description: "Short summary",
-							snippet: "Longer excerpt from the page",
-							published_at: "2026-03-01T00:00:00Z",
-						},
-						{ url: "https://example.com/two", description: "Only a description" },
-						{ title: "No URL", description: "dropped" },
-					],
-				},
-				{ headers: { "Content-Type": "application/json", "x-request-id": "req-keen-1" } },
-			),
-		);
+	it("uses the keyed endpoint and X-API-Key when a key is stored", async () => {
+		const captured: SearchRequest[] = [];
+		const response = await searchKeenable({
+			...keyed("bun runtime release notes"),
+			fetch: captureJson(captured, () => Response.json(RESULTS)),
+		});
 
-		const response = await searchKeenable({ ...makeParams("latest ai news"), recency: "week", limit: 5, fetch });
+		expect(captured).toHaveLength(1);
+		expect(captured[0].url).toBe("https://api.keenable.ai/v1/search");
+		expect(captured[0].headers.get("X-API-Key")).toBe(TEST_KEY);
+		expect(captured[0].headers.has("X-Keenable-Title")).toBe(false);
+		expect(captured[0].body).toEqual({ query: "bun runtime release notes", max_results: 10 });
+		expect(response.authMode).toBe("api_key");
+	});
 
-		expect(calls).toHaveLength(1);
-		expect(calls[0].url).toBe("https://api.keenable.ai/v1/search");
-		expect(calls[0].headers["X-API-Key"]).toBe(TEST_KEY);
-		expect(calls[0].headers).not.toHaveProperty("X-Keenable-Title");
-		expect(calls[0].body).toEqual({ query: "latest ai news", max_results: 5, published_after: "7d" });
-		expect(response).toMatchObject({
-			provider: "keenable",
-			authMode: "api_key",
-			requestId: "req-keen-1",
-			sources: [
-				{
-					title: "Result One",
-					url: "https://example.com/one",
-					snippet: "Longer excerpt from the page",
-					publishedDate: "2026-03-01T00:00:00Z",
-				},
-				{ title: "https://example.com/two", url: "https://example.com/two", snippet: "Only a description" },
-			],
+	it("falls back to the keyless public endpoint without a key", async () => {
+		const captured: SearchRequest[] = [];
+		const response = await searchKeenable({
+			...keyless("bun runtime release notes"),
+			fetch: captureJson(captured, () => Response.json(RESULTS)),
+		});
+
+		expect(captured[0].url).toBe("https://api.keenable.ai/v1/search/public");
+		expect(captured[0].headers.get("X-Keenable-Title")).toBe("oh-my-pi");
+		expect(captured[0].headers.has("X-API-Key")).toBe(false);
+		expect(response.authMode).toBe("anonymous");
+	});
+
+	it("refuses anonymous search when a configured credential does not resolve", async () => {
+		vi.spyOn(keyedStorage.keys, "resolver").mockImplementation(() => async () => undefined);
+		const captured: SearchRequest[] = [];
+
+		await expect(
+			searchKeenable({ ...keyed("bun"), fetch: captureJson(captured, () => Response.json(RESULTS)) }),
+		).rejects.toThrow("Keenable credentials could not be resolved");
+		expect(captured).toHaveLength(0);
+	});
+
+	it("retries with a rotated credential after the first key is rejected", async () => {
+		const resolvedKeys = ["stale-keenable-key", "rotated-keenable-key"];
+		vi.spyOn(keyedStorage.keys, "resolver").mockImplementation(() => async () => resolvedKeys.shift());
+		const sentKeys: (string | null)[] = [];
+		const fetchImpl: FetchImpl = async (_input, init) => {
+			sentKeys.push(new Headers(init?.headers).get("X-API-Key"));
+			return sentKeys.length === 1
+				? new Response(JSON.stringify({ detail: "bad key" }), { status: 401 })
+				: new Response(JSON.stringify(RESULTS), { status: 200 });
+		};
+
+		const result = await searchKeenable({ ...keyed("bun"), fetch: fetchImpl });
+
+		expect(sentKeys).toEqual(["stale-keenable-key", "rotated-keenable-key"]);
+		expect(result.authMode).toBe("api_key");
+		expect(result.sources).toHaveLength(2);
+	});
+
+	it("maps results, dedupes URLs, and drops non-http URLs", async () => {
+		const response = await searchKeenable({
+			...keyless("bun"),
+			fetch: captureJson([], () => Response.json(RESULTS)),
+		});
+
+		expect(response.sources).toHaveLength(2);
+		expect(response.sources[0]).toMatchObject({
+			title: "Bun v1.4.3",
+			url: "https://bun.com/blog/bun-v1.4.3",
+			snippet: "Fixes 166 issues, addressing 122 👍.",
+			publishedDate: "2026-10-30T10:00:00Z",
 		});
 		expect(response.sources[0].ageSeconds).toBeGreaterThan(0);
+		expect(response.sources[1]).toMatchObject({ title: "https://bun.com/docs", url: "https://bun.com/docs" });
+		expect(response.sources[1].snippet).toBeUndefined();
 	});
 
-	it("runs keyless against the public endpoint with the app title header when no credential resolves", async () => {
-		const { fetch, calls } = capturingFetch(() =>
-			jsonResponse({ results: [{ title: "Public", url: "https://example.com/public" }] }),
-		);
-
-		const response = await searchKeenable({ ...makeParams("plain query", null), fetch });
-
-		expect(calls[0].url).toBe("https://api.keenable.ai/v1/search/public");
-		expect(calls[0].headers["X-Keenable-Title"]).toBe("oh-my-pi");
-		expect(calls[0].headers).not.toHaveProperty("X-API-Key");
-		expect(response.authMode).toBe("keyless");
-		expect(response.sources).toHaveLength(1);
-	});
-
-	it("maps a single site: and absolute date bounds to native filters, rewriting the query text", async () => {
-		const { fetch, calls } = capturingFetch(() =>
-			jsonResponse({ results: [{ title: "x", url: "https://github.com/x" }] }),
-		);
-
-		await searchKeenable({
-			...makeParams(
-				'"error handling" rust site:github.com/anthropics -site:gitlab.com after:2024-01-01 before:2024-06-01',
-			),
-			recency: "month",
-			fetch,
-		});
-
-		expect(calls[0].body).toEqual({
+	it("maps a single site:, date bounds, and phrases onto native fields", async () => {
+		expect(await bodyFor('"error handling" rust site:github.com after:2025-01-01 before:2026-01-01')).toEqual({
 			query: '"error handling" rust',
 			max_results: 10,
 			site: "github.com",
-			published_after: "2024-01-01",
-			published_before: "2024-06-01T00:00:00Z",
+			published_after: "2025-01-01",
+			published_before: "2026-01-01",
 		});
 	});
 
-	it("leaves multiple site: hosts to the central post-filter", async () => {
-		const { fetch, calls } = capturingFetch(() =>
-			jsonResponse({ results: [{ title: "x", url: "https://a.example" }] }),
-		);
-
-		await searchKeenable({ ...makeParams("docs site:a.example site:b.example"), fetch });
-
-		expect(calls[0].body).not.toHaveProperty("site");
-		expect(calls[0].body.query).toBe("docs");
+	it("maps recency to a relative published_after and clamps the result count", async () => {
+		expect(await bodyFor("bun release", { recency: "week", numSearchResults: 500 })).toEqual({
+			query: "bun release",
+			max_results: 50,
+			published_after: "7d",
+		});
 	});
 
-	it("retries once without time filters when a filtered search returns nothing", async () => {
-		const { fetch, calls } = capturingFetch((_call, index) =>
-			jsonResponse({ results: index === 0 ? [] : [{ title: "Retry hit", url: "https://example.com/retry" }] }),
-		);
-
-		const response = await searchKeenable({ ...makeParams("obscure topic"), recency: "day", fetch });
-
-		expect(calls).toHaveLength(2);
-		expect(calls[0].body).toHaveProperty("published_after", "1d");
-		expect(calls[1].body).not.toHaveProperty("published_after");
-		expect(response.sources.map(s => s.url)).toEqual(["https://example.com/retry"]);
+	it("never sends search operators as keywords", async () => {
+		expect(await bodyFor("tokio site:github.com site:docs.rs")).toEqual({ query: "tokio", max_results: 10 });
+		expect(await bodyFor("site:github.com site:docs.rs")).toEqual({
+			query: "github.com docs.rs",
+			max_results: 10,
+		});
+		expect(await bodyFor("site:docs.rs/tokio")).toEqual({
+			query: "docs.rs/tokio",
+			max_results: 10,
+			site: "docs.rs",
+		});
 	});
 
-	it("does not retry an empty unfiltered search", async () => {
-		const { fetch, calls } = capturingFetch(() => jsonResponse({ results: [] }));
-
-		const response = await searchKeenable({ ...makeParams("nothing here"), fetch });
-
-		expect(calls).toHaveLength(1);
-		expect(response.sources).toEqual([]);
+	it("rejects a date-only query without calling the API", async () => {
+		const captured: SearchRequest[] = [];
+		await expect(
+			searchKeenable({ ...keyless("after:2025-01-01"), fetch: captureJson(captured, () => Response.json(RESULTS)) }),
+		).rejects.toThrow("Keenable needs search terms");
+		expect(captured).toHaveLength(0);
 	});
 
-	it("surfaces API errors as provider-tagged SearchProviderError with the upstream message", async () => {
-		const { fetch } = capturingFetch(
-			() => new Response(JSON.stringify({ error: "Missing app identifier" }), { status: 400 }),
-		);
-
-		const error = await searchKeenable({ ...makeParams("q"), fetch }).catch((e: unknown) => e);
-
-		expect(error).toBeInstanceOf(SearchProviderError);
-		expect((error as SearchProviderError).provider).toBe("keenable");
-		expect((error as SearchProviderError).status).toBe(400);
-		expect((error as SearchProviderError).message).toContain("Missing app identifier");
+	it("rejects an unexpected response shape", async () => {
+		await expect(
+			searchKeenable({ ...keyless("bun"), fetch: captureJson([], () => Response.json({ results: "nope" })) }),
+		).rejects.toThrow("unexpected response shape");
 	});
 
-	it("admits the auto chain only with a credential but is always explicitly selectable", () => {
-		const provider = new KeenableProvider();
-		expect(provider.isAvailable(makeAuthStorage(undefined))).toBe(false);
-		expect(provider.isExplicitlyAvailable(makeAuthStorage(undefined))).toBe(true);
-		expect(provider.isAvailable(makeAuthStorage(TEST_KEY))).toBe(true);
+	it("is explicitly available without a key but auto-admitted only with one", async () => {
+		const provider = await getSearchProvider("keenable");
+		expect(await provider.isAvailable(keylessStorage)).toBe(false);
+		expect(await provider.isExplicitlyAvailable(keylessStorage)).toBe(true);
+		expect(await provider.isAvailable(keyedStorage)).toBe(true);
 	});
 });

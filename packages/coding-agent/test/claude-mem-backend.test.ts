@@ -435,7 +435,12 @@ describe("claudeMemBackend session lifecycle", () => {
 		expect(inject?.query).toEqual({ cwd: settings.getCwd() });
 		expect(session.refreshBaseSystemPrompt).toHaveBeenCalledTimes(1);
 
-		const instructions = await claudeMemBackend.buildDeveloperInstructions("/tmp", settings, session as never);
+		const instructions = await claudeMemBackend.buildDeveloperInstructions(
+			"/tmp",
+			"/tmp",
+			settings,
+			session as never,
+		);
 		expect(instructions).toContain("<claude_mem_context>\n## Recent\n- fixed the parser\n</claude_mem_context>");
 
 		expect(await startTurn(session as never, "hello")).toBeUndefined();
@@ -500,33 +505,52 @@ describe("claudeMemBackend session lifecycle", () => {
 		expect(toolNames(worker.received("POST", "/api/sessions/observations"))).toEqual(["TodoWrite"]);
 	});
 
-	it("unwraps xd:// device writes to the device tool and skips memory devices and memory:// reads", async () => {
+	it("observes a single bash tool command as that tool and skips memory commands and memory:// reads", async () => {
 		const worker = startWorker();
-		const fixture = await startPrimary(worker, "s-xd");
+		const fixture = await startPrimary(worker, "s-cmd");
 		const { session, state } = fixture;
 		await registerPrompt(fixture);
 
+		const dispatched = (...toolCommands: object[]) => ({ content: "out", details: { toolCommands } });
 		toolCall(
 			session,
-			"write",
-			"call-xd-recall",
-			{ path: "xd://recall", content: '{"query":"x"}' },
-			{ content: "remembered" },
+			"bash",
+			"call-cmd-recall",
+			{ command: "recall x | head" },
+			dispatched({ tool: "recall", mode: "execute", exitCode: 0, args: { query: "x" } }),
+		);
+		toolCall(
+			session,
+			"bash",
+			"call-cmd-mixed",
+			{ command: "lsp hover && recall x" },
+			dispatched(
+				{ tool: "lsp", mode: "execute", exitCode: 0, args: { action: "hover" } },
+				{ tool: "recall", mode: "execute", exitCode: 0, args: { query: "x" } },
+			),
 		);
 		toolCall(session, "read", "call-mem-read", { path: "memory://1234" }, { content: "---\nid: 1234\n---" });
 		toolCall(
 			session,
-			"write",
-			"call-xd-lsp",
-			{ path: "xd://lsp", content: '{"action":"hover"}' },
-			{ content: "sig" },
+			"bash",
+			"call-cmd-lsp",
+			{ command: "lsp hover" },
+			dispatched({ tool: "lsp", mode: "execute", exitCode: 0, args: { action: "hover" } }),
 		);
-		toolCall(session, "write", "call-real-write", { path: "notes.md", content: "hello" }, { content: "written" });
+		toolCall(
+			session,
+			"bash",
+			"call-cmd-help",
+			{ command: "lsp --help" },
+			dispatched({ tool: "lsp", mode: "help", exitCode: 0 }),
+		);
+		toolCall(session, "bash", "call-plain-bash", { command: "ls" }, { content: "a.ts" });
 		await state.flush();
 
 		const posted = worker.received("POST", "/api/sessions/observations");
-		expect(toolNames(posted)).toEqual(["lsp", "Write"]);
-		expect(posted[0]?.body).toMatchObject({ tool_input: { action: "hover" }, tool_use_id: "call-xd-lsp" });
+		expect(toolNames(posted)).toEqual(["lsp", "Bash", "Bash"]);
+		expect(posted[0]?.body).toMatchObject({ tool_input: { action: "hover" }, tool_use_id: "call-cmd-lsp" });
+		expect(posted[1]?.body).toMatchObject({ tool_input: { command: "lsp --help" } });
 	});
 
 	it("posts nothing when autoObserve is off", async () => {

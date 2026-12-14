@@ -141,7 +141,7 @@ export const claudeMemBackend: MemoryBackend = {
 		}
 	},
 
-	async buildDeveloperInstructions(_agentDir, settings, session): Promise<string | undefined> {
+	async buildDeveloperInstructions(_agentDir, _cwd, settings, session): Promise<string | undefined> {
 		const primary = primaryState(session);
 		const parts = [STATIC_INSTRUCTIONS];
 		if (primary?.contextSnippet) parts.push(primary.contextSnippet);

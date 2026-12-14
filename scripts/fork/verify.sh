@@ -17,7 +17,7 @@ echo "Verifying fork changes since $base"
 (cd packages/coding-agent && bun run check:types)
 
 # A merge resolved by hand must regenerate the catalog (see merge-upstream.sh).
-catalog="packages/catalog/src/models.json packages/catalog/src/compat/rules.json packages/catalog/src/compat/rules/auth/_order.kdl"
+catalog="packages/catalog/src/compat/rules.json packages/catalog/src/compat/rules/auth/_order.kdl"
 # shellcheck disable=SC2086 # fixed repo paths without whitespace
 before="$(shasum $catalog)"
 bun scripts/fork/reapply-catalog.ts >/dev/null
