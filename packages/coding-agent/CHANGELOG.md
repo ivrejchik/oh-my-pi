@@ -14,6 +14,10 @@
 - With the claude-mem backend, subagents always run on the main thread (`task.workerThreads` is ignored): their memory aliases the parent's live claude-mem state, which has no cross-thread bridge.
 - `/login keenable` stores a Keenable API key for the upstream `web/keenable` engine.
 
+### Fixed
+
+- The claude-mem backend no longer observes an `eval` call that ran a memory tool (`tool.recall`, `tool.work_state_read`, …) or read a `memory://` URL through `tool.*`, nor a `bash` call that ran a memory tool command: observing that output fed stored memory back into memory.
+
 ## [19.6.1] - 2026-12-14
 
 ### Breaking Changes

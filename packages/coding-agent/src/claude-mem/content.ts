@@ -70,6 +70,12 @@ export interface ObservedTool {
 	args: unknown;
 }
 
+/** A memory tool, or a `read` of a `memory://` URL: output that is stored memory. */
+function readsMemory(tool: string, args: unknown): boolean {
+	if (OBSERVATION_SKIP_TOOLS[tool]) return true;
+	return tool === "read" && isRecord(args) && typeof args.path === "string" && args.path.startsWith(MEMORY_URL_PREFIX);
+}
+
 /** Tool commands a `bash` call dispatched (`details.toolCommands`). */
 function bashToolCommands(result: unknown): { tool: string; mode: unknown; args?: unknown }[] {
 	const details = isRecord(result) ? result.details : undefined;
@@ -81,25 +87,39 @@ function bashToolCommands(result: unknown): { tool: string; mode: unknown; args?
 }
 
 /**
+ * Whether an `eval` call bridged a memory tool or a `memory://` read. Each bridged
+ * `tool.*` call leaves a status event (`op` = tool name, `path` for `read`) on its
+ * cell, or on the call for older results. A log that dropped events past its cap
+ * may have dropped such a call, so it counts as one.
+ */
+function evalReadMemory(result: unknown): boolean {
+	const details = isRecord(result) ? result.details : undefined;
+	if (!isRecord(details)) return false;
+	const logs: unknown[] = [details, ...(Array.isArray(details.cells) ? details.cells : [])];
+	return logs.some(log => {
+		if (!isRecord(log)) return false;
+		if (typeof log.statusEventsElided === "number" && log.statusEventsElided > 0) return true;
+		if (!Array.isArray(log.statusEvents)) return false;
+		return log.statusEvents.some(
+			event => isRecord(event) && typeof event.op === "string" && readsMemory(event.op, event),
+		);
+	});
+}
+
+/**
  * Decide what a finished tool call looks like to the observer, or `undefined`
  * when it must not be observed.
  *
- * Discoverable tools run as commands inside a `bash` call, listed in the
- * result's `details.toolCommands`. A bash call that dispatched a memory tool
- * carries recalled memories in its output — a feedback loop — so it is skipped
- * whole. A bash call that executed exactly one tool command is observed as that
- * tool with its arguments. `read memory://…` is skipped for the same reason.
+ * Memory tools and `read memory://…` return stored memory; observing them would
+ * feed recall back into memory. The same holds for calls that run them inside:
+ * a `bash` call whose `details.toolCommands` lists a memory tool, and an `eval`
+ * call that bridged one through `tool.*` (see {@link evalReadMemory}); both are
+ * skipped whole. A bash call that executed exactly one tool command is observed
+ * as that tool with its arguments.
  */
 export function resolveObservedTool(toolName: string, args: unknown, result: unknown): ObservedTool | undefined {
-	if (OBSERVATION_SKIP_TOOLS[toolName]) return undefined;
-	if (
-		toolName === "read" &&
-		isRecord(args) &&
-		typeof args.path === "string" &&
-		args.path.startsWith(MEMORY_URL_PREFIX)
-	) {
-		return undefined;
-	}
+	if (readsMemory(toolName, args)) return undefined;
+	if (toolName === "eval") return evalReadMemory(result) ? undefined : { name: toolName, args };
 	if (toolName !== "bash") return { name: toolName, args };
 	const dispatches = bashToolCommands(result);
 	if (dispatches.some(dispatch => OBSERVATION_SKIP_TOOLS[dispatch.tool])) return undefined;

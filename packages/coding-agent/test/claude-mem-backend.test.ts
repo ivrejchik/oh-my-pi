@@ -553,6 +553,40 @@ describe("claudeMemBackend session lifecycle", () => {
 		expect(posted[1]?.body).toMatchObject({ tool_input: { command: "lsp --help" } });
 	});
 
+	it("skips eval calls that bridged a memory tool or a memory:// read and observes other eval calls", async () => {
+		const worker = startWorker();
+		const fixture = await startPrimary(worker, "s-eval");
+		const { session, state } = fixture;
+		await registerPrompt(fixture);
+
+		const evalCall = (id: string, cell: Record<string, unknown>) =>
+			toolCall(
+				session,
+				"eval",
+				id,
+				{ cells: [{ language: "js", code: "…" }] },
+				{
+					content: "out",
+					details: { cells: [{ index: 0, code: "…", output: "out", status: "complete", ...cell }] },
+				},
+			);
+		evalCall("call-eval-ws", { statusEvents: [{ op: "work_state_read", chars: 70 }] });
+		evalCall("call-eval-recall", {
+			statusEvents: [
+				{ op: "grep", chars: 3 },
+				{ op: "recall", chars: 900 },
+			],
+		});
+		evalCall("call-eval-memread", { statusEvents: [{ op: "read", path: "memory://4242", chars: 400 }] });
+		evalCall("call-eval-elided", { statusEvents: [{ op: "grep", chars: 3 }], statusEventsElided: 12 });
+		evalCall("call-eval-plain", { statusEvents: [{ op: "read", path: "src/a.ts", chars: 40 }] });
+		await state.flush();
+
+		const posted = worker.received("POST", "/api/sessions/observations");
+		expect(toolNames(posted)).toEqual(["eval"]);
+		expect(posted[0]?.body).toMatchObject({ tool_use_id: "call-eval-plain" });
+	});
+
 	it("posts nothing when autoObserve is off", async () => {
 		const worker = startWorker();
 		const { session, state } = await startPrimary(worker, "s-quiet", { "claudeMem.autoObserve": false });
